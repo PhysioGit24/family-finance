@@ -38,6 +38,15 @@ jobs:
       - run: npm ci && npx playwright install --with-deps chromium
         working-directory: web
       - run: node web/check.js
+      # Both of these start the app or fill a demo database here, so they need its requirements.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install --require-hashes -r requirements.txt
+      - run: PYTHON=python node web/check-server.mjs
+      - run: PYTHON=python node web/check-phone.mjs
       # The price relay, and the phone's side of it.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
