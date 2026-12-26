@@ -4,6 +4,18 @@ Versions follow [Semantic Versioning](https://semver.org).
 
 ## Unreleased
 
+### Release check
+
+- After the upgrade, a mutual fund whose cost came from the old prices (100 times too high) no longer shows a false 99% loss
+- A fund saved while the price site was down gets its value once a price arrives, and prices refresh even if the app only runs before 05:00 UTC
+- Pressing Save twice saves once, and going back to the split step no longer replaces the saved split
+- "Today" is the Israel date in the Docker image, not the UTC one
+- One slow price site no longer freezes the server, and saving while the database is locked, full or read-only gives a plain message
+- A night when the price site is down no longer erases known fund fees, and a cut-off answer no longer replaces the fund list
+- An address with a trailing slash or `:443` no longer refuses every sign-in, and a Hebrew app name no longer stops phone alerts
+- New checks: an upgrade and rollback rehearsal, a smoke test, a load test, and browser checks of the server and phone versions
+- Test suite: 1057 tests
+
 ### Backups, restore and export
 
 - A checked copy of the database every day, without any setup: 7 daily, 4 weekly and 12 monthly copies are kept (`FD_BACKUP_DIR` puts them elsewhere)
