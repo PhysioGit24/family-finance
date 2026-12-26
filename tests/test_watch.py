@@ -1,10 +1,12 @@
 """The app watching the price updater."""
 import asyncio
+import io
 from datetime import datetime, timedelta, timezone
+from email.header import decode_header, make_header
 
 import pytest
 
-from app import alerts, db, watch
+from app import alerts, db, jobs, watch
 
 START = datetime(2026, 10, 20, 12, tzinfo=timezone.utc)
 HOUR = timedelta(hours=1)
@@ -127,3 +129,30 @@ def test_watch_starts_only_when_asked_and_stops_on_shutdown(tmp_path, monkeypatc
     with TestClient(main.create_app(watch_updater=True) if asked else main.create_app()) as client:
         client.get("/static/style.css")
     assert seen == (["start", "stop"] if asked else [])
+
+
+@pytest.mark.parametrize("name", ["Alloc", "הקופה", "הקופה המשפחתית של משפחה עם שם ארוך מאוד " * 3])
+def test_the_app_name_fits_in_the_notification_header(monkeypatch, name):
+    sent = []
+    monkeypatch.setenv("FD_NTFY_URL", "https://ntfy.example/topic")
+    monkeypatch.setenv("FD_APP_NAME", name)
+    monkeypatch.setattr(alerts.urllib.request, "urlopen", lambda req, **k: sent.append(req) or io.BytesIO())
+    alerts._push("x")
+    title = sent[0].get_header("Title")
+    title.encode("latin-1")
+    assert "\n" not in title and str(make_header(decode_header(title))) == db.app_name()
+    assert title == name or not name.isascii()
+
+
+@pytest.mark.parametrize("send", ["watch", "daily job"])
+def test_a_mistyped_private_address_stays_out_of_the_log(conn, monkeypatch, capsys, send):
+    monkeypatch.setenv("FD_NTFY_URL", "ntfy.example/private-topic")  # no https://
+    if send == "watch":
+        check(conn, START + 27 * HOUR)
+    else:
+        with db.transaction(conn):
+            conn.execute("INSERT INTO alerts (key, kind, message, created_at) VALUES ('k', 'stale', 'm', 'x')")
+        monkeypatch.setattr(alerts, "refresh", lambda conn: 0)
+        jobs._apply(conn, False, push=True)
+    out = "".join(capsys.readouterr())
+    assert "ValueError" in out and "private-topic" not in out

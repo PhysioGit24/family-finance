@@ -137,7 +137,7 @@ def adopt_sources(conn) -> None:
 
 
 def set_quoted_currencies(conn) -> None:
-    """A ticker saved before its first price (adopted, or added offline) says ILS, which would link its tax to the CPI."""
+    """A ticker saved before its first price (adopted, offline, or during an outage) says ILS, which would link its tax to the CPI."""
     with transaction(conn):
         for acc in conn.execute("SELECT id, symbol FROM accounts WHERE price_source = 'yahoo' AND currency = 'ILS'").fetchall():
             row = estimates._price(conn, "yahoo", acc["symbol"])
@@ -148,10 +148,11 @@ def set_quoted_currencies(conn) -> None:
 
 
 def value_new_units(conn) -> None:
-    """A fund added by units while offline has no balance yet; its first price gives it one."""
+    """A fund added by units while no price could be had has no balance yet; its first price gives it one."""
     with transaction(conn):
         for acc in conn.execute("SELECT * FROM accounts WHERE active = 1 AND shares > 0 AND NOT EXISTS "
-                                "(SELECT 1 FROM snapshots WHERE account_id = accounts.id)").fetchall():
+                                "(SELECT 1 FROM snapshots WHERE account_id = accounts.id) AND NOT EXISTS "
+                                "(SELECT 1 FROM holdings WHERE account_id = accounts.id AND active = 1)").fetchall():
             price = portfolio.market_price(conn, acc)
             if price:
                 logic.record_balance(conn, acc["id"], round(acc["shares"] * price))
@@ -228,16 +229,21 @@ FULL_RUN_HOUR = 5
 
 
 def daily(conn, full: bool = False) -> None:
-    """The first run from FULL_RUN_HOUR (UTC) does everything, as does a new install's first one.
+    """The first run of a UTC day from FULL_RUN_HOUR does everything, as does a new install's first one.
+    Before that hour a run is full only if a whole day was missed (on the phone: whenever today has none).
     The others fetch only what hasn't answered since then, and touch alerts and estimates only if
-    something new arrived. Before that hour nothing is pushed: it is night in Israel.
+    something new arrived. Before that hour nothing is pushed, except by a new install or --full:
+    it is night in Israel.
     The phone leaves out the fund fees (hundreds of requests) and brings the lists on their own."""
     phone = db.local_mode()
     backup_changed = not phone and backup.run_daily(conn)  # first: a failing source can't delay it
     stamp = now()
     day, night = stamp[:10], datetime.fromisoformat(stamp).hour < FULL_RUN_HOUR
     last = get_setting(conn, "full_run_day")
-    full = full or not last or (last != day and not night)
+    forced = full or not last
+    # the phone pushes nothing, and may only ever be opened early in the morning
+    missed = phone or (date.fromisoformat(day) - date.fromisoformat(last or day)).days > 1
+    full = forced or (last != day and (not night or missed))
     since = day if full else last
     done = frozenset() if full else frozenset(_ok_since(conn, since))
     if phone and db.prices_on():
@@ -257,7 +263,7 @@ def daily(conn, full: bool = False) -> None:
     if not phone:
         update_tracks(conn)
     if full or backup_changed or _ok_since(conn, since) - done:
-        _apply(conn, full, push=full or not night)
+        _apply(conn, full, push=forced or not night)
     if full:  # only now, so a run that crashed is repeated in full
         with transaction(conn):
             set_setting(conn, "full_run_day", day)
@@ -265,9 +271,8 @@ def daily(conn, full: bool = False) -> None:
 
 
 def _apply(conn, full: bool, push: bool) -> None:
-    if db.local_mode():
-        set_quoted_currencies(conn)  # first: following units needs it
-        value_new_units(conn)
+    set_quoted_currencies(conn)  # first: following units needs it
+    value_new_units(conn)
     fill_start_prices(conn)
     if full:
         fill_missing_names(conn)
@@ -277,7 +282,8 @@ def _apply(conn, full: bool, push: bool) -> None:
         sent = push and alerts.notify(conn)
     except Exception as exc:  # a failed notification must not fail the job
         sent = False
-        print(f"notification failed: {exc}", file=sys.stderr)
+        # the text can hold the private address, so only the kind of error is logged
+        print(f"notification failed: {type(exc).__name__}", file=sys.stderr)
     print(f"daily job: {recorded} estimates recorded, {new} new alerts, notification {'sent' if sent else 'not sent'}")
 
 

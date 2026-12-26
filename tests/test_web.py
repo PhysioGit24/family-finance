@@ -2,7 +2,9 @@ import json
 import re
 import pytest
 import sqlite3
-from datetime import date
+import time
+from datetime import date, datetime, time as dtime, timedelta, timezone
+from pathlib import Path
 from conftest import plain, row_id
 def test_requires_sign_in(tmp_path, monkeypatch):
     monkeypatch.setenv("FD_DB_PATH", str(tmp_path / "x.db"))
@@ -553,7 +555,8 @@ def test_partner_is_welcomed_once(client):
     client.db.commit()
     assert "set up this app" not in client.get("/").text
     client.switch("Partner")
-    assert "<bdi>Alex</bdi> set up this app" in client.get("/").text
+    # One span: the card is a flex box, which would put the name, the words and the link in columns.
+    assert '<p class="year-card"><span><bdi>Alex</bdi> set up this app' in client.get("/").text
     assert "set up this app" not in client.get("/").text
 
 
@@ -678,3 +681,93 @@ def test_the_language_saved_in_settings_stays_after_signing_out(client):
     client.post("/settings/language", data={"language": "he"}, follow_redirects=False)
     client.app.dependency_overrides.clear()
     assert '<html lang="he" dir="rtl">' in client.get("/login").text
+
+
+def _another_day(monkeypatch):
+    """A time zone whose date isn't the UTC one right now, as in Israel just after midnight."""
+    monkeypatch.setenv("TZ", "Etc/GMT-14" if datetime.now(timezone.utc).hour >= 10 else "Etc/GMT+12")
+    time.tzset()
+
+
+def test_a_net_worth_value_is_dated_today_where_the_server_is(client, monkeypatch):
+    _another_day(monkeypatch)
+    try:
+        client.post("/networth", data={"name": "Flat", "kind": "asset", "value": "100"})
+        assert client.db.execute("SELECT date FROM net_values").fetchone()[0] == date.today().isoformat()
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_the_change_since_approval_counts_from_the_local_day(client, monkeypatch):
+    monkeypatch.setenv("TZ", "Etc/GMT-14")  # 01:00 here is still yesterday in UTC, whatever the hour
+    time.tzset()
+    try:
+        approved = datetime.combine(date.today(), dtime(1)).astimezone(timezone.utc).isoformat(timespec="seconds")
+        client.post("/accounts", data={"name": "A", "bucket": "long_term"})
+        client.db.execute("INSERT INTO snapshots (account_id, date, balance, kind, created_at) VALUES (?, ?, 10000, 'entered', 'x')",
+                          (row_id(client.db, "accounts", 1), (date.today() - timedelta(days=40)).isoformat()))
+        client.db.execute("INSERT INTO sessions (month, status, approved_at, created_at) VALUES ('2020-01', 'approved', ?, 'x')", (approved,))
+        client.db.commit()
+        client.post(f"/accounts/{row_id(client.db, 'accounts', 1)}/set", data={"field": "balance", "value": "150"})
+        page = plain(client.get("/").text)
+        assert "₪150" in page  # the balance was saved
+        assert "+₪50" not in page  # both the balance and the approval are from today, so nothing changed since
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_saving_twice_is_stopped_on_the_server_version_only(client, tmp_path, monkeypatch):
+    assert '<script src="/static/once.js"></script>' in client.get("/login").text
+    monkeypatch.setenv("FD_LOCAL", "1")  # the phone's router.js does this itself, and lets a failed send be retried
+    monkeypatch.setenv("FD_DB_PATH", str(tmp_path / "local.db"))
+    from fastapi.testclient import TestClient
+    from app import main
+    assert "once.js" not in TestClient(main.create_app()).get("/").text
+
+
+def test_the_image_keeps_israel_time():
+    assert "\nENV TZ=Asia/Jerusalem\n" in (Path(__file__).parent.parent / "Dockerfile").read_text()
+
+
+def test_back_to_the_split_step_keeps_a_split_typed_by_hand(client):
+    month = f"{date.today():%Y-%m}"
+    url, plan = f"/session/{month}?step=split", f"/session/{month}/plan"
+    client.post("/goals", data={"name": "Trip", "bucket": "short_term", "target_amount": "24000",
+                                "target_date": f"{date.today().year + 1}-12-31"})
+
+    def ticked(url=url):
+        page = client.get(url).text
+        radios = re.findall(r'<input type="radio" name="choice" value="(\w+)"([^>]*)>', page)
+        assert len(radios) == 2 and all("required" in attrs for _, attrs in radios)
+        return [value for value, attrs in radios if "checked" in attrs], '<details class="card" open>' in page
+
+    amount = {"savings_amount": "6000", "next": "split"}
+    first = client.post(plan, data=amount, follow_redirects=False).headers["location"]
+    assert first == url + "&fresh=1"  # nothing chosen yet
+    assert ticked(first) == (["suggested"], False)
+    assert f'href="{url}"' in client.get(f"/session/{month}?step=buy").text
+    for data, expected in (({"choice": "suggested"}, "suggested"), ({"choice": "long_term", "alloc_short_term": "0"}, "long_term")):
+        client.post(plan, data={"savings_amount": "6000", "next": "buy", **data})
+        assert ticked() == ([expected], False)
+
+    # The month is reopened, then goes through the amount step again with the same amount.
+    assert f'href="{url}"' in client.get(f"/session/{month}").text
+    opened = client.get(f"/session/{month}").url
+    assert ticked(str(opened)) == (["long_term"], False)
+    again = client.post(plan, data=amount, follow_redirects=False).headers["location"]
+    assert again == url
+    assert ticked(again) == (["long_term"], False)
+
+    own = {"savings_amount": "6000", "next": "buy", "alloc_emergency": "1000", "alloc_short_term": "3500",
+           "alloc_long_term": "", "notes": "my own split"}
+    client.post(plan, data=own)
+    assert ticked() == ([], True)
+    # saving from the open box, with the numbers it shows, changes nothing
+    page = client.get(url).text
+    shown = dict(re.findall(r'name="(alloc_\w+)" inputmode="decimal"[^>]*?value="([^"]*)"', page))
+    client.post(plan, data={**own, **shown, "notes": re.search(r'<textarea name="notes" rows="3">([^<]*)', page)[1]})
+    assert dict(client.db.execute("SELECT bucket, amount FROM allocations")) == {
+        "emergency": 1000_00, "short_term": 3500_00, "long_term": 1500_00}
+    assert client.db.execute("SELECT notes FROM sessions WHERE month = ?", (month,)).fetchone()[0] == "my own split"

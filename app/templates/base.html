@@ -10,6 +10,8 @@
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
 <link rel="stylesheet" href="/static/style.css">
 <script src="/static/theme.js"></script>
+{# The phone version's router.js does this itself, and lets a failed send be tried again. #}
+{% if not LOCAL_MODE %}<script src="/static/once.js"></script>{% endif %}
 {# Words for the page scripts, in the head so every script can read them whenever it loads. #}
 {% if lang == 'he' %}<script type="application/json" id="words">{{ JS_WORDS|tojson }}</script>{% endif %}
 <title>{% block title %}{{ APP_NAME }}{% endblock %}</title>

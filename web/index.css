@@ -3,7 +3,7 @@
 :root[data-theme="light"] { --bg: #f2f5f3; --text: #17201b; --line: #d5ddd8; --bad: #ba2d28; color-scheme: light; }
 body { margin: 0; font: 16px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--text); }
 iframe { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; }
-#status { position: fixed; top: env(safe-area-inset-top); left: 0; right: 0; padding: 4px 12px; text-align: center; background: var(--bg); }
+#status { position: fixed; top: env(safe-area-inset-top); left: 0; right: 0; padding: 4px 12px; text-align: center; background: var(--bg); max-height: 40vh; overflow: auto; }
 #status:empty { display: none; }
 #alert { position: fixed; bottom: env(safe-area-inset-bottom); left: 0; right: 0; padding: 4px 12px 12px; text-align: center; background: var(--bg); border-top: 2px solid var(--bad); }
 #alert[hidden] { display: none; }

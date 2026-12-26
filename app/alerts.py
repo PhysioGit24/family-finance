@@ -6,6 +6,7 @@ never contain amounts or account names, only "N new alerts, open the app"."""
 import os
 import urllib.request
 from datetime import date, timedelta
+from email.header import Header
 
 from . import backup, estimates, exposure, logic, returns, riseup, sources
 from .db import app_name, get_setting, local_mode, now, transaction
@@ -213,7 +214,10 @@ def display(conn, today: date | None = None) -> list[dict]:
 
 
 def _push(text: str) -> None:
-    req = urllib.request.Request(os.environ["FD_NTFY_URL"], data=text.encode(), method="POST", headers={"Title": app_name()})
+    title = app_name()
+    if not title.isascii():  # a header can't carry Hebrew; ntfy reads the RFC 2047 form
+        title = Header(title, "utf-8").encode(maxlinelen=0)
+    req = urllib.request.Request(os.environ["FD_NTFY_URL"], data=text.encode(), method="POST", headers={"Title": title})
     if token := os.environ.get("FD_NTFY_TOKEN"):
         req.add_header("Authorization", f"Bearer {token}")
     urllib.request.urlopen(req, timeout=5).read()

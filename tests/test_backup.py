@@ -4,11 +4,13 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import time
 import zipfile
 from collections import Counter
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -679,3 +681,61 @@ def test_the_downloads_ask_for_a_fresh_passkey_sign_in(client, fresh, monkeypatc
         assert 'action="/passkeys/reauth"' in page and 'action="/settings/export/' not in page
         for word in words:
             assert word in page, word
+
+
+# ---- the server scripts in deploy/, with fake commands on PATH ---------------
+
+DEPLOY = Path(__file__).resolve().parent.parent / "deploy"
+
+
+def _fakes(tmp_path, **commands):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    for name, body in commands.items():
+        (bin_dir / name).write_text("#!/bin/sh\n" + body + "\n")
+        (bin_dir / name).chmod(0o755)
+    return {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+
+
+@pytest.mark.parametrize("broken, locked, ntfy, code, alerts", [
+    ("offsite", False, True, 1, 1), ("usb", False, True, 1, 1), ("", False, True, 0, 0),
+    ("", True, True, 1, 1), ("offsite", False, False, 1, 0),
+])
+def test_offsite_backup_tries_every_repository_and_says_when_it_failed(tmp_path, broken, locked, ntfy, code, alerts):
+    log = tmp_path / "log"
+    env = _fakes(tmp_path, docker="exit 0", mountpoint=f"exit {int(locked)}",
+                 restic=f'echo "restic $RESTIC_REPOSITORY $1" >> {log}; [ "$RESTIC_REPOSITORY" != "{broken}" ]',
+                 # the alert itself fails too: it must not change the exit code
+                 curl=f'echo "curl $* $(cat)" >> {log}; exit 7')
+    config = tmp_path / "backup.env"
+    config.write_text("RESTIC_REPOSITORY=offsite\nLOCAL_REPOSITORY=usb\n"
+                      + ("FD_NTFY_URL=https://ntfy.invalid/topic\n" if ntfy else ""))
+    env.pop("FD_NTFY_URL", None)
+    result = subprocess.run(["bash", str(DEPLOY / "backup.sh")], env={**env, "BACKUP_ENV": str(config)},
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == code, result.stderr
+    lines = log.read_text().splitlines() if log.exists() else []
+    if not locked:
+        assert {"restic offsite backup", "restic usb backup"} <= set(lines)
+    sent = [line for line in lines if line.startswith("curl")]
+    assert len(sent) == alerts
+    if sent:
+        assert "The off-site backup failed. Check the server." in sent[0]
+        assert "ntfy.invalid/topic" not in sent[0].split(' url = ')[0]  # the private address isn't in the process list
+
+
+@pytest.mark.parametrize("fails", ["luksFormat", "open", ""])
+def test_volume_setup_can_be_run_again_after_a_mistyped_passphrase(tmp_path, fails):
+    env = _fakes(tmp_path, cryptsetup=f'[ "$1" != "{fails}" ]', fallocate='touch "$3"', **{
+        "mkfs.ext4": "exit 0", "mount": "exit 0", "install": "exit 0", "touch": '/usr/bin/touch "$@" 2>/dev/null; exit 0',
+        "chown": "exit 0"})
+    script = tmp_path / "setup.sh"  # the same script without the root check, which a test can't pass
+    script.write_text("".join(line for line in (DEPLOY / "setup-encrypted-volume.sh").read_text().splitlines(True)
+                              if "$EUID" not in line))
+    image = tmp_path / "volume.img"
+    env.update(IMG=str(image), MNT=str(tmp_path / "mnt"))
+    run = lambda: subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=60)
+    assert (run().returncode == 0) == (not fails)
+    assert image.exists() == (not fails)
+    image.write_text("an existing volume")
+    assert run().returncode == 1 and image.read_text() == "an existing volume"

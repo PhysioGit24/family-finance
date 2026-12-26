@@ -17,10 +17,14 @@ fi
 
 echo "Creating $SIZE encrypted volume at $IMG, mounted at $MNT."
 echo "You will choose a passphrase. Store it in your password manager: without it the data is unrecoverable."
+# A mistyped passphrase must not leave the new file behind, or the next run refuses. Only reached
+# when this run creates it.
+trap 'rm -f "$IMG"' EXIT
 fallocate -l "$SIZE" "$IMG"
 chmod 600 "$IMG"
 cryptsetup luksFormat --type luks2 "$IMG"
 cryptsetup open "$IMG" "$NAME"
+trap - EXIT
 mkfs.ext4 -q -L finance "/dev/mapper/$NAME"
 mkdir -p "$MNT"
 mount "/dev/mapper/$NAME" "$MNT"

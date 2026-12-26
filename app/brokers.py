@@ -458,16 +458,22 @@ def save_import(conn, user: str, broker: str, funds: list[FundPlan], choices: di
             acc = match_account(conn, f.symbol, f.name, broker)
             if acc is None and not f.lots:
                 continue  # fully sold and never entered here
+            source = "maya" if f.symbol.isdigit() else "yahoo"
             if acc is None:
                 ira = pick["bucket"] == "ira"
                 conn.execute(
                     "INSERT INTO accounts (id, name, bucket, portfolio, owner, institution, price_source, symbol, "
                     "currency, tax_method, exposure_currency) VALUES (new_id(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (f.name, "long_term" if ira else pick["bucket"], "ira" if ira else "", pick["owner"], label,
-                     "maya" if f.symbol.isdigit() else "yahoo", f.symbol, currency,
+                     source, f.symbol, currency,
                      "foreign_fx" if foreign else "", currency if currency in ("USD", "EUR", "GBP") else ""))
                 acc = conn.execute("SELECT * FROM accounts WHERE id = last_insert_rowid()").fetchone()
                 done["created"] += 1
+            elif prices_on() and not acc["symbol"]:  # matched by name: without these its value never follows a price
+                conn.execute("UPDATE accounts SET price_source = ?, symbol = ? WHERE id = ?", (source, f.symbol, acc["id"]))
+                if foreign:
+                    conn.execute("UPDATE accounts SET currency = ?, tax_method = 'foreign_fx' WHERE id = ?", (currency, acc["id"]))
+                acc = conn.execute("SELECT * FROM accounts WHERE id = ?", (acc["id"],)).fetchone()
             done["funds"] += 1
             # identical trades on one day are kept by count: add only what is not stored yet.
             # Estimated units (no units column) are not part of the identity; they are updated.
@@ -528,7 +534,7 @@ def save_import(conn, user: str, broker: str, funds: list[FundPlan], choices: di
                 conn.execute("UPDATE accounts SET price_source = '', shares = NULL WHERE id = ?", (acc["id"],))
             elif local_mode():  # added before the phone had prices: it needs a source for its new units
                 conn.execute("UPDATE accounts SET price_source = ? WHERE id = ? AND price_source = ''",
-                             ("maya" if f.symbol.isdigit() else "yahoo", acc["id"]))
+                             (source, acc["id"]))
         if cash is not None:  # one cash account per broker, found again on the next import
             acc = conn.execute("SELECT id FROM accounts WHERE active = 1 AND name = ? ORDER BY id LIMIT 1",
                                (f"{label} cash",)).fetchone()
@@ -658,10 +664,13 @@ def add_routes(app, conn, current_user, render) -> None:
 
     @app.post("/accounts/import/confirm")
     async def import_confirm(request: Request, user=Depends(current_user)):
+        # Saving looks things up on other sites, so everything after the form runs off the event loop.
+        return await run_in_threadpool(confirm, await request.form(), user)
+
+    def confirm(form, user):
         d = draft_of(user)
         if d is None:
             return RedirectResponse("/accounts/import", status_code=303)
-        form = await request.form()
         owners = {"joint", *[r["name"] for r in conn.execute("SELECT name FROM users")]}
         owner = str(form.get("owner", "joint"))
         owner = owner if owner in owners else "joint"

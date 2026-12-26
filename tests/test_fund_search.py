@@ -47,8 +47,10 @@ def test_refresh_replaces_and_empty_keeps(conn):
     assert funds_list.refresh(conn, sources.parse_tase_list(HE, EN)) == 4
     assert funds_list.refresh(conn, []) == 0
     assert conn.execute("SELECT COUNT(*) FROM fund_list").fetchone()[0] == 4
-    funds_list.refresh(conn, [{"number": "9", "name_he": "x", "name_en": "", "symbol": "", "kind": "fund"}])
-    assert [r[0] for r in conn.execute("SELECT number FROM fund_list")] == ["9"]
+    assert funds_list.refresh(conn, [_row("9", "x")]) == 0  # under half the stored list: a cut-off answer
+    assert conn.execute("SELECT COUNT(*) FROM fund_list").fetchone()[0] == 4
+    funds_list.refresh(conn, [_row("8", "y"), _row("9", "x")])
+    assert [r[0] for r in conn.execute("SELECT number FROM fund_list ORDER BY number")] == ["8", "9"]
 
 
 def numbers(conn, q, **kw):
@@ -222,14 +224,64 @@ def test_fee_batch_skips_fresh_rows_and_survives_a_failure(conn, monkeypatch):
 
     monkeypatch.setattr(sources, "fetch_maya_fees", fake)
     assert funds_list.refresh_fees(conn, pause=0) == 2
-    assert sorted(asked) == ["2", "3", "5"] and asked[-1] == "5"  # stale last; fresh and IE skipped
+    assert sorted(asked) == ["2", "3", "5"]  # fresh and IE skipped
     assert conn.execute("SELECT fee, abroad FROM fund_fees WHERE number = '3'").fetchone()[:] == (0.72, 1.0)
     assert conn.execute("SELECT fee FROM fund_fees WHERE number = '2'").fetchone()[0] is None  # failed try recorded
     assert conn.execute("SELECT 1 FROM fund_fees WHERE number = '4'").fetchone() is None
-    # next run: the failed fund is not retried ahead of a fund never checked
+    # next run: the failed fund is not retried today
     funds_list.refresh(conn, rows + [_row("9", "קרן", isin="IL09")])
     asked.clear()
     assert funds_list.refresh_fees(conn, limit=1, pause=0) == 1 and asked == ["9"]
+
+
+def _fund_fees(conn, count, monkeypatch, down):
+    """`count` funds checked 40 days ago with a known fee; numbers in `down` fail."""
+    funds_list.refresh(conn, [_row(str(n), "קרן", isin=f"IL{n}") for n in range(10, 10 + count)])
+    conn.executemany("INSERT INTO fund_fees VALUES (?, 0.5, 1, date('now', ?))",
+                     [(str(n), f"-{100 - n} days") for n in range(10, 10 + count)])
+    asked = []
+
+    def fake(number, kind):
+        asked.append(number)
+        if number in down:
+            raise sources.SourceError("down")
+        return 0.72, 0.0
+
+    monkeypatch.setattr(sources, "fetch_maya_fees", fake)
+    return asked
+
+
+def _stored(conn, number):
+    return conn.execute("SELECT fee, abroad, checked = date('now') FROM fund_fees WHERE number = ?", (number,)).fetchone()[:]
+
+
+def test_a_failed_fee_check_keeps_the_known_fee(conn, monkeypatch):
+    _fund_fees(conn, 3, monkeypatch, {"10", "12"})
+    assert funds_list.refresh_fees(conn, pause=0) == 1
+    assert _stored(conn, "10") == (0.5, 1.0, 1) and _stored(conn, "12") == (0.5, 1.0, 1)  # marked, so not first again
+    assert _stored(conn, "11") == (0.72, 0.0, 1)
+
+
+def test_fee_batch_stops_when_maya_is_down(conn, monkeypatch):
+    asked = _fund_fees(conn, 20, monkeypatch, {str(n) for n in range(10, 30)})
+    assert funds_list.refresh_fees(conn, pause=0) == 0
+    assert len(asked) == 5
+    assert [_stored(conn, n) for n in asked] == [(0.5, 1.0, 0)] * 5  # asked again tomorrow
+
+
+def test_funds_that_always_fail_do_not_block_the_older_fees(conn, monkeypatch):
+    funds_list.refresh(conn, [_row(str(n), "קרן", isin=f"IL{n}") for n in range(10, 16)])
+    conn.execute("INSERT INTO fund_fees VALUES ('15', 0.5, 1, date('now', '-40 days'))")
+
+    def fake(number, kind):
+        if number != "15":  # five funds never checked, and never answered for
+            raise sources.SourceError("down")
+        return 0.72, 0.0
+
+    monkeypatch.setattr(sources, "fetch_maya_fees", fake)
+    for _ in range(20):
+        funds_list.refresh_fees(conn, pause=0)
+    assert _stored(conn, "15") == (0.72, 0.0, 1)
 
 
 def _row(number, name, kind="fund", isin="", en=""):

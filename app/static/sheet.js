@@ -3,6 +3,14 @@
 (() => {
   const sheet = document.querySelector(".sheet"), cancel = sheet && sheet.querySelector(".sheet-cancel");
   if (!cancel) return;
+  // Only the sheet takes the keyboard: the header, steps, menu and footer behind it are off.
+  // The footer comes after this script, so wait for the whole page.
+  const trap = () => {
+    for (let el = sheet; el !== document.body; el = el.parentElement)
+      for (const other of el.parentElement.children)
+        if (other !== el && !other.matches(".sheet-backdrop, script")) other.inert = true;
+  };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", trap); else trap();
   sheet.focus();
   let y0 = null, dy = 0;
   const end = () => {

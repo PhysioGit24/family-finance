@@ -10,7 +10,9 @@ Pension and Keren Hishtalmut are payroll-driven with no logged contribution amou
 so their "return" is simply the fund's own published return (reusing
 projection.bucket_annual_yield), clearly not a money-weighted figure of ours.
 """
+from bisect import bisect_right
 from datetime import date, timedelta
+from operator import itemgetter
 
 from . import estimates, history, projection
 
@@ -128,21 +130,28 @@ def _benchmark_series(conn) -> list[tuple[str, float]] | None:
     ).fetchall()
     if not rows:
         return None
+    # One query per currency, not one per day: estimates.fx_rate's rule, the last rate on or before
+    # the date, else the earliest.
+    fx: dict[str, tuple[list[str], list[float]]] = {}
     out = []
     for r in rows:
-        rate = estimates.fx_rate(conn, r["currency"] or "USD", r["date"])
+        currency = estimates.in_major_units(r["currency"] or "USD", 0)[0]
+        if currency in ("ILS", ""):
+            rate = 1.0
+        else:
+            if currency not in fx:
+                found = conn.execute("SELECT date, rate FROM fx WHERE currency = ? ORDER BY date", (currency,)).fetchall()
+                fx[currency] = ([f["date"] for f in found], [f["rate"] for f in found])
+            dates, rates = fx[currency]
+            rate = rates[max(bisect_right(dates, r["date"]) - 1, 0)] if dates else None
         if rate:
             out.append((r["date"], r["value"] * rate))
     return out or None
 
 
 def _benchmark_price_on_or_before(series: list[tuple[str, float]], on_date: str) -> float | None:
-    price = None
-    for d, p in series:
-        if d > on_date:
-            break
-        price = p
-    return price
+    i = bisect_right(series, on_date, key=itemgetter(0))
+    return series[i - 1][1] if i else None
 
 
 def _benchmark_equivalent_value(benchmark_series, flows_in: list[tuple[date, int]], as_of_price: float) -> int | None:

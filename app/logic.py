@@ -602,6 +602,9 @@ def mark_transfer(conn, transfer_id: int, done: bool, user: str,
     if not t or bool(t["done"]) == done:
         return
     fund = transfer_fund(conn, t)
+    # Compared here, not in SQL: a number too big for SQLite would be a crash of its own.
+    if fund_id and fund_id not in {r["id"] for r in conn.execute("SELECT id FROM accounts")}:
+        raise ValueError("That fund doesn't exist")
     if fund_id:  # picked on the checklist for a line that names no fund
         fund.update(account_id=fund_id, holding_id=None)
     sell = fund["action"] == "sell"

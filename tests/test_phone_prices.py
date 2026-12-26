@@ -218,6 +218,17 @@ def test_reimport_after_prices_turn_on(client, tmp_path, monkeypatch, fake_sourc
         assert facts(conn) == fresh
 
 
+def test_a_late_currency_keeps_a_cpi_tax_index_picked_by_hand(conn):
+    from app import jobs, lookup, tax
+    conn.execute("INSERT INTO accounts (id, name, bucket, price_source, symbol, currency, tax_method) "
+                 "VALUES (1, 'x', 'long_term', 'yahoo', 'VOO', 'ILS', 'ils_cpi')")
+    lookup.cache_rows(conn, "yahoo", "VOO", "price", "USD", [("2026-12-01", 100.0)])
+    conn.commit()
+    jobs.set_quoted_currencies(conn)
+    account = conn.execute("SELECT * FROM accounts WHERE id = 1").fetchone()
+    assert account["currency"] == "USD" and tax.index_used(account) == "CPI"
+
+
 def test_an_adopted_us_ticker_follows_price_and_rate_and_is_taxed_in_dollars(tmp_path, monkeypatch):
     _, conn = phone(tmp_path, monkeypatch)
     from app import db, estimates, jobs, lookup, logic, tax

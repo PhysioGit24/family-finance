@@ -148,3 +148,20 @@ def test_window_keeps_withdrawals_before_its_first_deposit(conn):
     add_approved_allocation(conn, "2026-06", "long_term", 1_000_00, "2026-06-01T00:00:00")
     assert returns._deposit_flows(conn, "long_term", "2026-01-01", "2026-12-31") == [
         (date(2026, 1, 10), 3_000_00), (date(2026, 6, 1), -1_000_00)]
+
+
+def test_benchmark_lookups_do_not_grow_with_the_price_history(conn):
+    add_approved_allocation(conn, "2025-01", "long_term", 10_000_00, "2025-01-01T00:00:00")
+    acc = add_account(conn, "LT fund", "long_term")
+    enter(conn, acc, 11_000_00, "2026-01-01")
+    conn.executemany("INSERT INTO market_data VALUES ('yahoo', 'SPY', ?, 'price', 400, 'USD', 'x')",
+                     [(f"2025-{m:02d}-{d:02d}",) for m in range(1, 13) for d in range(1, 29)])
+    conn.executemany("INSERT INTO fx VALUES (?, 'USD', ?)", [("2025-06-01", 3.50), ("2025-09-01", 4.00)])
+    # a date before the first rate takes the earliest one, later ones the last rate on or before
+    series = returns._benchmark_series(conn)
+    assert [returns._benchmark_price_on_or_before(series, d) for d in ("2024-12-31", "2025-01-01", "2025-08-31", "2025-09-02")] \
+        == [None, 1400.0, 1400.0, 1600.0]
+    queries = []
+    conn.set_trace_callback(queries.append)
+    returns._benchmark_series(conn)
+    assert len(queries) <= 3

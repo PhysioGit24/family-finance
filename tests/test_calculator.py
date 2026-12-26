@@ -1,3 +1,5 @@
+import random
+
 from app import calculator as c, logic
 from app.db import set_setting
 
@@ -112,3 +114,15 @@ def test_session_approval_lists_unit_purchases(client):
     rows = [r[0] for r in db.execute("SELECT description FROM transfers")]
     assert rows == ["Buy 6 units of World ETF", "Left as cash from Long-term portfolio"]
     assert db.execute("SELECT SUM(amount) FROM transfers").fetchone()[0] == 1000_00  # nothing goes missing
+
+
+def test_rounding_never_spends_more_than_there_is():
+    rng = random.Random(1)
+    for _ in range(3000):
+        weights = [rng.randint(1, 50) for _ in range(rng.randint(2, 7))]
+        funds = [F(i, f"F{i}", rng.choice((0, rng.randint(0, 10_000))), w * 100 / sum(weights))
+                 for i, w in enumerate(weights)]
+        cash = rng.randint(1, 10_000)
+        result = c.calculate(cash, funds)
+        plan = result.plans[0]
+        assert plan.cash_left == cash - plan.buys and plan.cash_left >= 0, (cash, funds)

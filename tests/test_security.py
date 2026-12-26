@@ -1,8 +1,10 @@
 """Sign-in plumbing: server-side sessions, single-use challenges, rate limits, host check."""
+import asyncio
 import os
 import subprocess
 import sys
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -48,6 +50,24 @@ def test_session_is_server_side_and_logout_revokes_it(raw):
     assert raw.post("/auth/logout").status_code == 200
     replay = TestClient(raw.app, cookies=stolen)
     assert replay.get("/", follow_redirects=False).status_code == 303
+
+
+def test_only_a_signed_in_logout_is_logged(raw):
+    logged = lambda: raw.db.execute("SELECT COUNT(*) FROM audit_log WHERE action = 'logout'").fetchone()[0]
+    assert raw.post("/auth/logout").json() == {"ok": True}
+    assert logged() == 0
+    _sign_in(raw)
+    raw.post("/auth/logout")
+    assert logged() == 1
+
+
+def test_static_files_are_kept_and_revalidated_pages_are_not_stored(raw):
+    r = raw.get("/static/style.css")
+    assert r.headers["cache-control"] == "no-cache"
+    again = raw.get("/static/style.css", headers={"If-None-Match": r.headers["etag"]})
+    assert again.status_code == 304 and again.headers["cache-control"] == "no-cache"
+    assert raw.get("/login").headers["cache-control"] == "no-store"
+    assert raw.get("/static/nothing.css").headers["cache-control"] == "no-store"  # an error page can name the person
 
 
 def test_session_expires_even_when_active(raw):
@@ -116,3 +136,48 @@ def test_app_imports_without_webauthn():
     """The phone version has no webauthn package; only the passkey routes may need it."""
     code = "import sys; sys.modules['webauthn'] = None; import app.main"
     subprocess.run([sys.executable, "-c", code], check=True, env={**os.environ, "FD_NO_AUTOAPP": "1"})
+
+
+def test_health_says_when_the_database_is_gone(client, tmp_path):
+    assert client.get("/healthz").text == "ok"
+    for f in tmp_path.glob("app.db*"):
+        f.rename(f.with_name("gone-" + f.name))
+    r = client.get("/healthz")
+    assert r.status_code == 503 and r.text == "database unavailable"
+
+
+def test_health_answers_while_a_request_holds_the_lock_and_another_process_writes(client):
+    async def ask():
+        transport = httpx.ASGITransport(app=client.app)
+        async with client.app.state.lock, httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            return await asyncio.wait_for(http.get("/healthz"), 5)
+
+    client.db.execute("BEGIN IMMEDIATE")
+    try:
+        assert asyncio.run(ask()).text == "ok"
+    finally:
+        client.db.rollback()
+
+
+@pytest.mark.parametrize("given, clean", [
+    ("https://Alloc.Example.com/", "https://alloc.example.com"),
+    ("https://alloc.example.com:443", "https://alloc.example.com"),
+    ("http://localhost:80/", "http://localhost"),
+    ("https://alloc.example.com:8443", "https://alloc.example.com:8443"),
+    ("http://localhost:443", "http://localhost:443"),
+])
+def test_the_address_is_written_the_way_browsers_send_it(monkeypatch, given, clean):
+    monkeypatch.setenv("FD_ORIGIN", given)
+    assert auth.origin() == clean
+
+
+def test_an_empty_key_file_gets_a_new_key(tmp_path, monkeypatch):
+    monkeypatch.delenv("FD_SECRET_KEY")
+    monkeypatch.delenv("FD_SECRET_KEY_FILE", raising=False)
+    monkeypatch.setenv("FD_DB_PATH", str(tmp_path / "app.db"))
+    made = tmp_path / "secret_key"
+    made.write_text("\n")
+    made.chmod(0o644)
+    assert len(main._secret_key()) == 64 and made.stat().st_mode & 0o777 == 0o600
+    made.write_text("typed by hand\n")  # a key already in use stays byte for byte
+    assert main._secret_key() == "typed by hand\n"

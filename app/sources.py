@@ -5,6 +5,7 @@ Every fetcher returns plain rows and raises SourceError on any problem; the dail
 records the failure and keeps the last good value.
 """
 import csv
+import functools
 import io
 import json
 import math
@@ -19,6 +20,7 @@ from datetime import date, datetime, timedelta, timezone
 
 USER_AGENT = "Mozilla/5.0 (alloc daily job)"
 TIMEOUT = 30
+MAX_BYTES = 50_000_000  # the largest real answers are a few MB
 
 # The complete set of price_source values an account/holding can have. "" means no
 # daily estimate. gemelnet/pensianet/maya symbols are fund or security numbers
@@ -35,6 +37,30 @@ PRICE_FETCHERS = {"yahoo": "fetch_price", "maya": "fetch_maya"}
 
 class SourceError(Exception):
     pass
+
+
+def _shaped(fn):
+    """Valid JSON of the wrong shape is a failed source like any other, not a crash."""
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except (AttributeError, TypeError, KeyError, IndexError, ArithmeticError, RecursionError) as exc:
+            raise SourceError(f"{fn.__name__}: unexpected response ({type(exc).__name__})") from exc
+    return run
+
+
+def _sane(rows: list[tuple]) -> list[tuple]:
+    """Rows are (date or month, ..., value). Leaves out a value that can't be a price or a rate
+    (zero, negative, NaN, absurd) and a date that hasn't come yet; a bad date raises ValueError."""
+    last = (datetime.now(timezone.utc) + timedelta(days=1)).date().isoformat()  # Israel is ahead of UTC
+    out = []
+    for row in rows:
+        day = row[0]
+        date.fromisoformat(day if len(day) != 7 else day + "-01")
+        if 0 < row[-1] < 1e12 and day <= last[:len(day)]:
+            out.append(row)
+    return out
 
 
 class Budget:
@@ -69,7 +95,11 @@ def _fetch(url: str, headers: dict | None = None, body: dict | None = None) -> s
             raise SourceError(f"{host}: gave up")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read().decode("utf-8")
+            raw = resp.read(MAX_BYTES + 1)
+            # read(n), unlike read(), says nothing about an answer cut off before its promised length
+            if len(raw) > MAX_BYTES or getattr(resp, "length", 0):
+                raise ValueError("answer too large or cut off")
+            return raw.decode("utf-8")
     except Exception as exc:
         # a 4xx is about this symbol; anything else means the host is not answering
         code = exc.code if isinstance(exc, urllib.error.HTTPError) else None
@@ -82,7 +112,7 @@ def _get_json(url: str, headers: dict | None = None, body: dict | None = None):
     text = _fetch(url, headers, body)
     try:
         return json.loads(text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise SourceError(f"{urllib.parse.urlsplit(url).netloc}: {exc}") from exc
 
 
@@ -91,6 +121,7 @@ def _get_json(url: str, headers: dict | None = None, body: dict | None = None):
 BOI_URL = "https://boi.org.il/PublicApi/GetExchangeRates"
 
 
+@_shaped
 def parse_boi(data: dict) -> list[tuple[str, str, float]]:
     """-> [(date, currency, ILS per unit)]"""
     out = []
@@ -99,11 +130,13 @@ def parse_boi(data: dict) -> list[tuple[str, str, float]]:
         when = (r.get("lastUpdate") or "")[:10]
         if r.get("key") and r.get("currentExchangeRate") and when:
             out.append((when, r["key"].upper(), float(r["currentExchangeRate"]) / float(unit)))
+    out = _sane(out)
     if not out:
         raise SourceError("Bank of Israel: no rates in response")
     return out
 
 
+@_shaped
 def fetch_fx() -> list[tuple[str, str, float]]:
     return parse_boi(_get_json(BOI_URL))
 
@@ -119,11 +152,12 @@ YAHOO_HOSTS = ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]
 YAHOO_PATH = "/v8/finance/chart/{symbol}?range=max&interval=1wk"
 
 
+@_shaped
 def parse_yahoo(data: dict) -> tuple[str, list[tuple[str, float]]]:
     """-> (currency, [(date, close)])"""
     try:
         result = data["chart"]["result"][0]
-        currency = result["meta"].get("currency", "")
+        currency = str(result["meta"].get("currency") or "")
         stamps = result.get("timestamp") or []
         closes = result["indicators"]["quote"][0]["close"]
     except (KeyError, IndexError, TypeError) as exc:
@@ -132,6 +166,7 @@ def parse_yahoo(data: dict) -> tuple[str, list[tuple[str, float]]]:
         (datetime.fromtimestamp(t, timezone.utc).date().isoformat(), float(c))
         for t, c in zip(stamps, closes) if c is not None
     ]
+    rows = _sane(rows)
     if not rows:
         raise SourceError("Yahoo: no prices in response")
     return currency, rows
@@ -144,20 +179,23 @@ def parse_yahoo(data: dict) -> tuple[str, list[tuple[str, float]]]:
 TWELVEDATA_URL = "https://api.twelvedata.com/time_series?symbol={symbol}&interval=1week&outputsize=5000&apikey={key}"
 
 
+@_shaped
 def parse_twelvedata(data: dict) -> tuple[str, list[tuple[str, float]]]:
     """-> (currency, [(date, close)])"""
     if data.get("status") == "error":
         raise SourceError(f"Twelve Data: {data.get('message', 'unknown error')}")
     try:
-        currency = data["meta"].get("currency", "")
+        currency = str(data["meta"].get("currency") or "")
         rows = sorted({(v["datetime"][:10], float(v["close"])) for v in data["values"]})
     except (KeyError, TypeError, ValueError) as exc:
         raise SourceError(f"Twelve Data: unexpected response ({exc})")
+    rows = _sane(rows)
     if not rows:
         raise SourceError("Twelve Data: no prices in response")
     return currency, rows
 
 
+@_shaped
 def fetch_price_twelvedata(symbol: str) -> tuple[str, list[tuple[str, float]]]:
     key = os.environ.get("FD_TWELVEDATA_KEY")
     if not key:
@@ -182,6 +220,7 @@ def _first_text(data, keys: tuple[str, ...]) -> str:
     return ""
 
 
+@_shaped
 def parse_yahoo_name(data: dict) -> str:
     try:
         meta = data["chart"]["result"][0]["meta"]
@@ -190,6 +229,7 @@ def parse_yahoo_name(data: dict) -> str:
     return _first_text(meta, ("longName", "shortName"))
 
 
+@_shaped
 def fetch_price_info(symbol: str) -> dict:
     """{"name", "currency", "rows"}; the name is blank when Yahoo doesn't give one."""
     errors = []
@@ -209,6 +249,7 @@ def fetch_price_info(symbol: str) -> dict:
     raise SourceError("; ".join(errors))
 
 
+@_shaped
 def fetch_price(symbol: str) -> tuple[str, list[tuple[str, float]]]:
     info = fetch_price_info(symbol)
     return info["currency"], info["rows"]
@@ -230,6 +271,7 @@ TASE_LIST_URL = "https://api.tase.co.il/api/content/searchentities?lang={lang}"
 MAYA_HEADERS = {"referer": "https://maya.tase.co.il/"}
 
 
+@_shaped
 def parse_tase_list(he: list, en: list) -> list[dict]:
     """TASE's searchable securities -> funds, ETFs and stocks only."""
     if not isinstance(he, list) or not isinstance(en, list):
@@ -260,6 +302,7 @@ def parse_tase_list(he: list, en: list) -> list[dict]:
     return rows
 
 
+@_shaped
 def parse_maya_fees(data: dict) -> tuple[float, float]:
     """-> (yearly fee in percent, share abroad 0-1)"""
     try:
@@ -273,15 +316,18 @@ def parse_maya_fees(data: dict) -> tuple[float, float]:
     return fee, 1.0 if major in ('מניות בחו"ל', "אחר") else 0.0
 
 
+@_shaped
 def fetch_maya_fees(number: str, kind: str) -> tuple[float, float]:
     path = "etf" if kind == "etf" else "mutual"
     return parse_maya_fees(_get_json(f"https://maya.tase.co.il/api/v1/funds/{path}/{urllib.parse.quote(number)}", MAYA_HEADERS))
 
 
+@_shaped
 def fetch_tase_list() -> list[dict]:
     return parse_tase_list(*(_get_json(TASE_LIST_URL.format(lang=lang), TASE_HEADERS) for lang in (0, 1)))
 
 
+@_shaped
 def parse_maya_security(data: dict) -> list[tuple[str, float]]:
     """-> [(date, close price in ILS)]"""
     rows = []
@@ -291,6 +337,7 @@ def parse_maya_security(data: dict) -> list[tuple[str, float]]:
             continue
         d, m, y = trade_date.split("/")  # DD/MM/YYYY
         rows.append((f"{y}-{m}-{d}", close / 100))  # CloseRate is agorot
+    rows = _sane(rows)
     if not rows:
         raise SourceError("Maya: no security prices in response")
     return sorted(set(rows))
@@ -301,6 +348,7 @@ def _maya_security(symbol: str, first: date, last: date) -> dict:
         "oId": symbol, "dFrom": first.isoformat(), "dTo": last.isoformat(), "pageNum": 1, "pType": "8", "TotalRec": 1, "lang": "1"})
 
 
+@_shaped
 def parse_maya_fund(data: list) -> list[tuple[str, float]]:
     """-> [(date, unit price in ILS)]"""
     rows = []
@@ -309,6 +357,7 @@ def parse_maya_fund(data: list) -> list[tuple[str, float]]:
         if price is None or not trade_date:
             continue
         rows.append((trade_date[:10], float(price) / 100))  # sellPrice is agorot
+    rows = _sane(rows)
     if not rows:
         raise SourceError("Maya: no fund prices in response")
     return sorted(set(rows))
@@ -323,6 +372,7 @@ def _maya_fund(symbol: str, first: date, last: date) -> list[tuple[str, float]]:
     return parse_maya_fund(data)
 
 
+@_shaped
 def fetch_maya(symbol: str) -> tuple[str, list[tuple[str, float]]]:
     today = datetime.now(timezone.utc).date()
     first = today - timedelta(days=MAYA_HISTORY_DAYS)
@@ -338,6 +388,7 @@ def fetch_maya(symbol: str) -> tuple[str, list[tuple[str, float]]]:
 YAHOO_TASE_PATH = "/v8/finance/chart/{symbol}?range=1mo&interval=1d"
 
 
+@_shaped
 def fetch_yahoo_tase(ticker: str) -> tuple[str, list[tuple[str, float]]]:
     """Maya's backup, in ILS. Yahoo only: Twelve Data could resolve the ticker to something else.
     Daily bars, because a weekly one is dated at the week's start but holds a later close."""
@@ -367,6 +418,7 @@ def _closing_by(rows: list[tuple[str, float]], day: str) -> float:
     return (max(before) if before else min(rows))[1]
 
 
+@_shaped
 def parse_maya_adjusted(data: dict) -> list[tuple[str, float]]:
     """Like parse_maya_security, in today's units: TASE leaves old closes as they were, so
     a fund later split 100 to 1 looks 100 times dearer. Its adjusted close shows the split
@@ -381,6 +433,7 @@ def parse_maya_adjusted(data: dict) -> list[tuple[str, float]]:
     return [(d, price / factors.get(d, 1)) for d, price in parse_maya_security(data)]
 
 
+@_shaped
 def fetch_range_on(source: str, symbol: str, day: str) -> tuple[str, float, float | None, float | None]:
     """-> (currency, close, low, high) for one of today's units. The close is the nearest one
     to `day`; low and high are of `day` itself, None when there are none."""
@@ -409,7 +462,7 @@ def fetch_range_on(source: str, symbol: str, day: str) -> tuple[str, float, floa
         for r in data["Items"]:
             if r.get("TradeDate") == f"{d}/{m}/{y}" and r.get("CloseRate") and r.get("LowRate") and r.get("HighRate"):
                 close = dict(rows).get(day)
-                if close:
+                if close and 0 < r["LowRate"] <= r["HighRate"] < 1e12:
                     scale = close / r["CloseRate"]  # agorot, and the same split correction as the close
                     low, high = r["LowRate"] * scale, r["HighRate"] * scale
     except SourceError:
@@ -422,13 +475,14 @@ def _yahoo_range(data: dict, day: str) -> tuple[float | None, float | None]:
         result = data["chart"]["result"][0]
         quote = result["indicators"]["quote"][0]
         for t, low, high in zip(result["timestamp"], quote["low"], quote["high"]):
-            if low and high and datetime.fromtimestamp(t, timezone.utc).date().isoformat() == day:
+            if low and high and 0 < low <= high < 1e12 and datetime.fromtimestamp(t, timezone.utc).date().isoformat() == day:
                 return float(low), float(high)
     except (KeyError, IndexError, TypeError):
         pass
     return None, None
 
 
+@_shaped
 def fetch_price_on(source: str, symbol: str, day: str) -> tuple[str, float]:
     """-> (currency, price of one of today's units on `day`)."""
     return fetch_range_on(source, symbol, day)[:2]
@@ -438,11 +492,13 @@ BOI_SERIES_URL = ("https://edge.boi.gov.il/FusionEdgeServer/sdmx/v2/data/dataflo
                   "RER_{currency}_ILS?startperiod={start}&endperiod={end}&format=csv")
 
 
+@_shaped
 def parse_boi_series(text: str) -> list[tuple[str, float]]:
     rows = [(r.get("TIME_PERIOD"), r.get("OBS_VALUE")) for r in csv.DictReader(io.StringIO(text))]
-    return sorted((d, float(v)) for d, v in rows if d and v)
+    return sorted(_sane([(d, float(v)) for d, v in rows if d and v]))
 
 
+@_shaped
 def fetch_fx_on(currency: str, day: str) -> float:
     """Bank of Israel's shekel rate for one unit of `currency` on a past day."""
     on = datetime.strptime(day, "%Y-%m-%d")
@@ -466,6 +522,7 @@ def _maya_name(url: str, headers: dict) -> str:
         return ""
 
 
+@_shaped
 def fetch_maya_name(symbol: str) -> str | None:
     """A security's or mutual fund's real name by its number: securities first, the common case."""
     query = urllib.parse.urlencode({"securityId": symbol, "lang": 0})
@@ -482,6 +539,7 @@ DATASETS = {"gemelnet": "gemelnet", "pensianet": "pensia-net"}
 RETURN_MONTHS = 36
 
 
+@_shaped
 def resource_ids(source: str) -> list[str]:
     """The datastore resources holding a fund's monthly data, newest first. data.gov.il splits
     each dataset by years (1999-2022, 2023, 2024-today, ...), so the latest returns are only in
@@ -499,6 +557,7 @@ def resource_ids(source: str) -> list[str]:
     return ids[::-1]
 
 
+@_shaped
 def _fund_data(source: str, fund_id: str) -> dict:
     """data.gov.il records for one fund, newest first, reaching back through older resources
     until there are enough months. -> {"result": {"records": [...]}}"""
@@ -523,6 +582,7 @@ def _field(row: dict, name: str):
     return None
 
 
+@_shaped
 def parse_fund_returns(data: dict) -> list[tuple[str, float]]:
     """-> [(YYYY-MM, monthly return %)]"""
     out = []
@@ -531,16 +591,21 @@ def parse_fund_returns(data: dict) -> list[tuple[str, float]]:
         if period is None or value in (None, ""):
             continue
         p = str(int(float(period)))
-        out.append((f"{p[:4]}-{p[4:6]}", float(value)))
+        month = f"{p[:4]}-{p[4:6]}"
+        date.fromisoformat(month + "-01")
+        if -100 < float(value) < 1000 and month <= date.today().isoformat()[:7]:
+            out.append((month, float(value)))
     if not out:
         raise SourceError("data.gov.il: no monthly returns for this fund")
     return sorted(set(out))
 
 
+@_shaped
 def fetch_fund_returns(source: str, fund_id: str) -> list[tuple[str, float]]:
     return parse_fund_returns(_fund_data(source, fund_id))
 
 
+@_shaped
 def fetch_fund_info(source: str, fund_id: str) -> dict:
     """A Gemel-Net / Pensia-Net fund's name and manager plus its monthly returns:
     {"name", "manager", "rows"}. Used when adding a fund by its number."""
@@ -556,6 +621,7 @@ TRACK_FIELDS = ("FUND_ID", "FUND_NAME", "MANAGING_CORPORATION", "FUND_CLASSIFICA
                 "SUB_SPECIALIZATION", "REPORT_PERIOD", "MONTHLY_YIELD", "YIELD_TRAILING_3_YRS", "YIELD_TRAILING_5_YRS")
 
 
+@_shaped
 def parse_tracks(records: list[dict]) -> list[dict]:
     """One row per fund in the latest month (a fund missing from it has closed). The datasets
     publish 3 and 5-year cumulative returns; 12 months is compounded from the monthly ones."""
@@ -569,7 +635,8 @@ def parse_tracks(records: list[dict]) -> list[dict]:
     year = sorted(periods)[-12:]
 
     def number_or_none(value):
-        return None if value in (None, "") else float(value)
+        number = None if value in (None, "") else float(value)
+        return number if number is not None and math.isfinite(number) else None
 
     out = []
     for number, months in funds.items():
@@ -591,6 +658,7 @@ def parse_tracks(records: list[dict]) -> list[dict]:
     return out
 
 
+@_shaped
 def fetch_tracks(source: str) -> list[dict]:
     """Every open fund in a dataset, reaching into older resources until there are 12 months."""
     records = []
@@ -619,6 +687,7 @@ CBS_USER_AGENT = (
 )
 
 
+@_shaped
 def parse_cbs_cpi(data: dict) -> list[tuple[str, float]]:
     """-> [(YYYY-MM, index value)], all on the latest base. CBS gives each month on the
     base in force then; a new base is "year N average = 100", so older values are
@@ -628,7 +697,7 @@ def parse_cbs_cpi(data: dict) -> list[tuple[str, float]]:
         for row in series.get("date", []):
             year, month = row.get("year"), row.get("month")
             base = row.get("currBase") or {}
-            if year and month and base.get("value") is not None:
+            if year and month and base.get("value") is not None and 0 < float(base["value"]) < 1e12:
                 months[year, month] = (base.get("baseDesc", ""), float(base["value"]))
     out, factor, newer = [], 1.0, None
     for (year, month), (desc, value) in sorted(months.items(), reverse=True):
@@ -644,8 +713,9 @@ def parse_cbs_cpi(data: dict) -> list[tuple[str, float]]:
         out.append((f"{year:04d}-{month:02d}", value * factor))
     if not out:
         raise SourceError("CBS: no CPI values in response")
-    return out[::-1]
+    return _sane(out[::-1])
 
 
+@_shaped
 def fetch_cbs_cpi() -> list[tuple[str, float]]:
     return parse_cbs_cpi(_get_json(CBS_CPI_URL, {"User-Agent": CBS_USER_AGENT}))

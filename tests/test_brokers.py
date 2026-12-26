@@ -542,3 +542,35 @@ def test_upload_lookups_run_without_the_lock(client, monkeypatch):
     data = make_xlsx([PS_HEAD, ps_row("Buy", "-1,000")])
     client.post("/accounts/import", data={"broker": "psagot"}, files={"transactions": ("h.xlsx", data)})
     assert held == [False] and not client.app.state.lock.locked()
+
+
+@pytest.mark.parametrize("broker", ["excellence", "psagot"])
+@pytest.mark.parametrize("mode", ["server", "phone", "phone without prices"])
+@pytest.mark.parametrize("symbol,currency,source", [("1183441", "ILS", "maya"), ("ABC", "USD", "yahoo")])
+def test_fund_matched_by_name_without_a_symbol_follows_the_files_price(conn, monkeypatch, broker, mode, symbol, currency, source):
+    from app import sources
+    if mode != "server":
+        monkeypatch.setenv("FD_LOCAL", "1")
+        monkeypatch.setenv("FD_PRICES", "1" if mode == "phone" else "")
+    monkeypatch.setattr(sources, "fetch_maya", lambda s: ("ILS", [("2026-12-21", 10.0)]))
+    monkeypatch.setattr(sources, "fetch_price", lambda s: ("USD", [("2026-12-21", 10.0)]))
+    monkeypatch.setattr(sources, "fetch_fx_on", lambda c, d: 3.0)
+    conn.execute("INSERT INTO accounts (name, bucket) VALUES ('Fund', 'long_term')")
+    trade = brokers.Trade(symbol, "Fund", "2024-01-01", "buy", 10.0, 1_000, 0, currency)
+    trade.rate = 1 if currency == "ILS" else 3.0
+    (plan,) = brokers.combine([trade], None, "2024-01-01")
+    brokers.save_import(conn, "Alex", broker, [plan], {symbol: {"bucket": "long_term", "owner": "joint"}}, "2026-12-21")
+    a = conn.execute("SELECT * FROM accounts").fetchone()
+    got = (a["symbol"], a["price_source"], a["currency"], a["tax_method"], a["shares"], a["invested_fx"])
+    if mode == "phone without prices":
+        assert got == ("", "", "ILS", "", None, None)
+    elif currency == "ILS":
+        assert got == (symbol, source, "ILS", "", 10, None)
+    else:
+        assert got == (symbol, source, "USD", "foreign_fx", 10, 1_000)
+
+
+def test_fund_matched_by_name_keeps_its_own_symbol(conn):
+    conn.execute("INSERT INTO accounts (name, bucket, price_source, symbol) VALUES ('Fund', 'long_term', 'yahoo', 'VOO')")
+    _save(conn, _plan())
+    assert tuple(conn.execute("SELECT symbol, price_source FROM accounts").fetchone()) == ("VOO", "yahoo")
