@@ -1,3 +1,5 @@
+from datetime import date
+
 import pytest
 
 from app import estimates
@@ -28,3 +30,14 @@ def test_demo_data_refuses_a_database_in_use(conn):
     with pytest.raises(ValueError):
         seed_demo.seed(conn)
     assert conn.execute("SELECT COUNT(*) c FROM accounts").fetchone()["c"] == 0
+
+
+@pytest.mark.parametrize("today", [date(2026, 1, 1), date(2026, 2, 1), date(2026, 3, 31), date(2028, 2, 29)])
+def test_demo_data_seeds_on_any_day(conn, today):
+    days = seed_demo.month_starts(today)
+    assert len(days) == seed_demo.MONTHS and days == sorted(days) and days[-1] == today
+    seed_demo.seed(conn, today)
+    # the 11 months before this one are approved; this month's session is still to do
+    months = today.year * 12 + today.month - 1
+    assert [r[0] for r in conn.execute("SELECT month FROM sessions WHERE status = 'approved' ORDER BY month")] == [
+        f"{m // 12}-{m % 12 + 1:02d}" for m in range(months - 11, months)]

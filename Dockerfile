@@ -3,6 +3,8 @@ FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     FD_DB_PATH=/data/finance.db
+# "today" is the household's day, not the UTC one; override TZ in your compose file if you live elsewhere
+ENV TZ=Asia/Jerusalem
 
 RUN groupadd --system --gid 10001 app && useradd --system --uid 10001 --gid app --no-create-home app \
     && install -d -o app -g app -m 700 /data

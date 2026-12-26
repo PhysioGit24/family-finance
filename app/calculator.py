@@ -112,12 +112,19 @@ def _split_by_deficit(cash: int, funds: list[Fund], values: dict[int, int]) -> d
     elif gap <= cash:  # fill every gap, spread the rest by target
         extra = cash - gap
         tsum = sum(f.target_pct for f in funds) or 1
-        return {k: round(d + extra * next(f.target_pct for f in funds if f.account_id == k) / tsum)
-                for k, d in deficits.items()}
+        return _exact({k: round(d + extra * next(f.target_pct for f in funds if f.account_id == k) / tsum)
+                       for k, d in deficits.items()}, cash)
     else:
         weights = deficits
     wsum = sum(weights.values()) or 1
-    return {k: round(cash * w / wsum) for k, w in weights.items()}
+    return _exact({k: round(cash * w / wsum) for k, w in weights.items()}, cash)
+
+
+def _exact(parts: dict[int, int], cash: int) -> dict[int, int]:
+    """Rounding each part can add up to an agora or two more than there is: the largest takes the difference."""
+    if any(parts.values()):  # all zero: no fund wants money, so none is forced in
+        parts[max(parts, key=parts.get)] += cash - sum(parts.values())
+    return parts
 
 
 def _buy(cash: int, funds: list[Fund], values: dict[int, int], fee: int, min_trade: int) -> tuple[list[Line], int, int]:

@@ -34,11 +34,13 @@ def rp_id() -> str:
 
 
 def origin() -> str:
-    return os.environ.get("FD_ORIGIN", "http://localhost:8080")
+    """FD_ORIGIN written the way a browser sends it, or nobody could sign in."""
+    scheme, sep, host = os.environ.get("FD_ORIGIN", "http://localhost:8080").rstrip("/").partition("://")
+    return scheme.lower() + sep + host.lower().removesuffix(":443" if scheme.lower() == "https" else ":80")
 
 
 def _hash(code: str) -> str:
-    return hashlib.sha256(code.encode()).hexdigest()
+    return hashlib.sha256(code.encode(errors="replace")).hexdigest()  # JSON can carry half a surrogate pair
 
 
 def create_invite(conn, user_name: str, hours: float = 24) -> str:
@@ -143,7 +145,12 @@ async def register_options(request: Request):
 
     conn = request.state.db
     _check_rate(request)
-    body = await request.json()
+    try:
+        body = await request.json()
+    except (ValueError, RecursionError):
+        body = None
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Malformed registration request.")
     invite = _valid_invite(conn, str(body.get("code", "")))
     if not invite:
         _failed(request, "unknown", "register_failed")
@@ -286,7 +293,8 @@ async def logout(request: Request):
     with transaction(request.state.db):
         if token:
             request.state.db.execute("DELETE FROM login_sessions WHERE token_hash = ?", (_hash(token),))
-        audit(request.state.db, user["name"] if user else "unknown", "logout")
+        if user:  # anyone can call this; a signed-out visitor mustn't fill the log
+            audit(request.state.db, user["name"], "logout")
     return JSONResponse({"ok": True})
 
 

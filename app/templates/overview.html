@@ -12,7 +12,7 @@
 
 {% if welcome %}
 {% set who %}<bdi>{{ welcome }}</bdi>{% endset %}{% set session_link %}<a href="/session">{{ _("this month's session") }}</a>{% endset %}
-<p class="year-card">{{ _('{name} set up this app. A good first step is {session}.', name=who, session=session_link) }}</p>
+<p class="year-card"><span>{{ _('{name} set up this app. A good first step is {session}.', name=who, session=session_link) }}</span></p>
 {% endif %}
 
 {% if setup_open %}

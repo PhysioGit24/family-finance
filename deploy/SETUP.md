@@ -32,8 +32,8 @@ sudo /opt/finance-dashboard/deploy/unlock.sh
 ## 3. Configure and start
 
 ```bash
-cp .env.example .env
-nano .env            # set FD_DATA and FD_DATA_MARKER (the two commented lines), and your tailnet name from step 4
+sudo cp .env.example .env
+sudo nano .env       # set FD_DATA and FD_DATA_MARKER (the two commented lines), and your tailnet name from step 4
 sudo docker compose up -d
 curl -s http://127.0.0.1:8080/healthz   # prints: ok
 ```
@@ -83,6 +83,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now finance-backup.timer
 ```
 
 restic is the encrypted copy kept off the server. The app's own daily copies in `data/backup` (see [Backups and restore](../README.md#backups-and-restore)) are not encrypted and stay on the same disk, so they don't replace it.
+
+To hear on your phone when a backup fails, also set `FD_NTFY_URL` (optional, the same ntfy address as in step 8) in `/etc/finance-backup.env`.
 
 Backups are encrypted by restic before they leave the machine. Test a restore once after setup and then each quarter.
 

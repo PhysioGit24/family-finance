@@ -1,9 +1,10 @@
 """Yahoo as Maya's backup, and refusing prices in the wrong unit."""
+import json
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
-from app import db, funds_list, jobs, lookup, sources
+from app import db, estimates, funds_list, gains, jobs, lookup, sources, tax
 
 TODAY = date.today()
 DAY = TODAY.isoformat()
@@ -136,8 +137,70 @@ def test_start_price_refusal_does_not_stop_the_job(conn, monkeypatch):
     assert prices(conn) == [(DAY, 12.0, "ILS")]
 
 
+def test_costs_worked_out_from_the_100x_prices_are_corrected_once(conn):
+    conn.execute("DELETE FROM settings WHERE key LIKE 'maya_%'")  # as on an install from before
+    conn.execute("INSERT INTO users (id, name, created_at) VALUES (1, 'Alex', 'x')")
+    # 1,000 units at a real 1.50, stored as 150. Costs: all from the wrong price; 200 units ticked for 300 ILS
+    # of real money; a real one from a broker file. A gaining ETF pays the tax the false loss would cancel.
+    funds = [(1, "5100001", 1000, 15_000_000), (2, "5100002", 1000, 800 * 15_000 + 30_000), (3, "5100003", 1000, 140_000),
+             (4, "1159250", 100, 5_000_000)]
+    for acc, symbol, shares, basis in funds:
+        conn.execute("INSERT INTO accounts (id, name, bucket, price_source, symbol, shares, tracked_units, tracked_basis, "
+                     "tracked_since, invested_date, tax_method) VALUES (?, 'Fund', 'long_term', 'maya', ?, ?, ?, ?, "
+                     "'2026-06-01', '2026-06-01', 'ils_cpi')", (acc, symbol, shares, shares, basis))
+        lookup.cache_rows(conn, "maya", symbol, "price", "ILS", [(DAY, 700.0 if acc == 4 else 150.0)])
+        conn.execute("INSERT INTO snapshots (id, account_id, date, balance, kind, created_at) "
+                     "VALUES (?, ?, '2026-06-01', ?, 'entered', 'x')", (acc, acc, 7_000_000 if acc == 4 else 15_000_000))
+    conn.execute("INSERT INTO sessions (id, month, created_at) VALUES (1, '2026-06', 'x')")
+    conn.execute("INSERT INTO transfers (session_id, description, amount, done, applied) VALUES (1, 'Buy', 29000, 1, ?)",
+                 (json.dumps({"account_id": 2, "shares": 200, "invested": 30_000}),))
+    conn.commit()
+    db.init(conn)
+    basis = lambda: [r[0] for r in conn.execute("SELECT tracked_basis FROM accounts ORDER BY id")]
+    assert basis() == [150_000, 150_000, 140_000, 5_000_000]
+    values = estimates.current_values(conn)
+    fund = conn.execute("SELECT * FROM accounts WHERE id = 1").fetchone()
+    assert gains.of(values[1][0], fund)["pct"] == 0
+    with_funds = tax.portfolio_tax(conn, values=values)["total_tax"]
+    conn.execute("UPDATE accounts SET active = 0 WHERE id IN (1, 2, 3)")
+    # Only the real cost's own gain (100 ILS) adds to the ETF's tax; no false loss takes any away.
+    assert with_funds >= tax.portfolio_tax(conn, values=values)["total_tax"] > 0
+    db.init(conn)
+    assert basis() == [150_000, 150_000, 140_000, 5_000_000]
+
+
+@pytest.mark.parametrize("shares, ticked, paid, basis, right", [
+    (1000, 950, 142_500, 892_500, 150_000),  # 50 units typed by hand at 100x, the rest really bought
+    (5, 10, 1_500, 750, 750),  # ticked units partly removed since: the cost is right
+    (5, 10, 1_500, 751_500, 9_000),  # the same, with units typed at 100x: still over 10 times the whole worth
+])
+def test_only_the_cost_of_units_not_ticked_is_corrected(conn, shares, ticked, paid, basis, right):
+    conn.execute("DELETE FROM settings WHERE key LIKE 'maya_%'")
+    conn.execute("INSERT INTO accounts (id, name, bucket, price_source, symbol, shares, tracked_basis) "
+                 "VALUES (1, 'Fund', 'long_term', 'maya', '5100001', ?, ?)", (shares, basis))
+    lookup.cache_rows(conn, "maya", "5100001", "price", "ILS", [(DAY, 150.0)])
+    conn.execute("INSERT INTO sessions (id, month, created_at) VALUES (1, '2026-06', 'x')")
+    conn.execute("INSERT INTO transfers (session_id, description, amount, done, applied) VALUES (1, 'Buy', ?, 1, ?)",
+                 (paid, json.dumps({"account_id": 1, "shares": ticked, "invested": paid})))
+    conn.commit()
+    db.init(conn)
+    assert conn.execute("SELECT tracked_basis FROM accounts").fetchone()[0] == right
+
+
+def test_a_database_with_its_prices_already_divided_still_gets_the_costs_corrected(conn):
+    conn.execute("DELETE FROM settings WHERE key = 'maya_costs_rescaled'")  # maya_funds_rescaled stays set
+    conn.execute("INSERT INTO accounts (id, name, bucket, price_source, symbol, shares, tracked_basis) "
+                 "VALUES (1, 'Fund', 'long_term', 'maya', '5100001', 1000, 15000000)")
+    lookup.cache_rows(conn, "maya", "5100001", "price", "ILS", [(DAY, 1.5)])
+    conn.commit()
+    db.init(conn)
+    db.init(conn)
+    assert conn.execute("SELECT tracked_basis FROM accounts").fetchone()[0] == 150_000
+    assert conn.execute("SELECT value FROM market_data").fetchone()[0] == 1.5  # not divided again
+
+
 def test_fund_prices_stored_in_agorot_are_divided_once(conn):
-    conn.execute("DELETE FROM settings WHERE key = 'maya_funds_rescaled'")  # as on an install from before
+    conn.execute("DELETE FROM settings WHERE key LIKE 'maya_%'")  # as on an install from before
     conn.executemany("INSERT INTO fund_list VALUES (?, '', '', '', ?, '', '', '')",
                      [("5100001", "fund"), ("5200002", "stock")])
     old = {"5100001": 226.0, "5300003": 150.0, "5200002": 40.0, "1183441": 2.5}

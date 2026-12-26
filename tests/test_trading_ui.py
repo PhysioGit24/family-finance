@@ -113,6 +113,19 @@ def test_confirm_is_a_sheet_over_the_buy_step(client):
     assert client.get("/static/sheet.js").status_code == 200
 
 
+def test_confirming_one_order_is_singular(client):
+    _load(client.db)
+    client.db.execute("UPDATE accounts SET active = 0 WHERE symbol != '1000002'")  # one fund, so one order
+    client.db.commit()
+    month = date.today().strftime("%Y-%m")
+    client.post(f"/session/{month}/plan", data={"savings_amount": "5000", "alloc_long_term": "5000"})
+    page = plain(client.get(f"/session/{month}?step=approve").text)
+    assert "Approve 1 order?" in page and "Approve 1 order · ₪5,000" in page
+    client.users["Alex"]["language"] = "he"  # the test sign-in skips the database
+    page = plain(client.get(f"/session/{month}?step=approve").text)
+    assert "לאשר פקודה אחת?" in page and "אישור פקודה אחת · " in page
+
+
 def test_map_labels_say_what_a_fund_invests_in():
     from app.makeup import short_label
     funds = {

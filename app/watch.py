@@ -72,7 +72,8 @@ async def check(conn, lock: asyncio.Lock, started: datetime, when: datetime) -> 
             try:  # off the event loop, holding no lock or transaction
                 await asyncio.to_thread(alerts._push, f"{app_name()}: {text}")
             except Exception as exc:  # noqa: BLE001 - tried again next time
-                print(f"updater warning not sent: {exc}", file=sys.stderr)
+                # the text can hold the private address, so only the kind of error is logged
+                print(f"updater warning not sent: {type(exc).__name__}", file=sys.stderr)
                 continue
         async with lock:
             with transaction(conn):

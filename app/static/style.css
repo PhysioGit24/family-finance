@@ -790,6 +790,7 @@ div.ticker > div { display: flex; flex-direction: column; flex: 0 0 auto; min-wi
 div.ticker .v { font-size: 17px; font-weight: 600; color: var(--text); white-space: nowrap; }
 .trade > .year-card { margin: 20px 20px 0; padding: 14px 18px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-2); font-size: 15px; }
 .year-card a { color: var(--text); text-underline-offset: 3px; }
+.trade > form.card { margin: 20px 20px 0; }  /* the recovery notice, in line with the cards around it */
 .hero-card { margin: 20px 20px 0; padding: 22px 18px 16px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--card); }
 .trade .hero-card > .hero, .trade .hero-card > .sec { padding: 0; }
 .hero .lbl { font-size: 15px; font-weight: 400; }
@@ -809,7 +810,7 @@ div.ticker .v { font-size: 17px; font-weight: 600; color: var(--text); white-spa
 #liquidity .swatch { width: 12px; height: 12px; border-radius: 50%; margin-inline-end: 6px; }
 #liquidity .value { text-align: end; font-weight: 700; }
 @media (min-width: 900px) {
-  .hero-card, .trade > .year-card { margin-inline: 0; }
+  .hero-card, .trade > .year-card, .trade > form.card { margin-inline: 0; }
   .trade > .sec, div.ticker { padding-inline: 0; }
 }
 
@@ -834,6 +835,9 @@ main.narrow-page > .sheet { position: fixed; inset: auto 0 0; z-index: 21; max-w
 
 /* Names people type can be one very long word: wrap it rather than push the page sideways. */
 bdi { overflow-wrap: anywhere; }
+/* The same for notes, and for names listed outside a <bdi>. Big amounts keep their digits together. */
+main :is(p, summary), .checklist span { overflow-wrap: anywhere; }
+main :is(.hero-amount, .total-line, .big) { overflow-wrap: normal; }
 .goal .r:not(.cap) > span { flex: none; }
 .pie-legend .name { min-width: 0; }
 .delta .nowrap { display: inline-block; white-space: normal; }  /* stays in one piece unless wider than the screen */
@@ -854,13 +858,17 @@ table.audit .day { white-space: nowrap; }
 }
 @media (max-width: 640px) { svg.chart .label.line-end { stroke-width: 7px; } }
 
+/* Tabbing to something low on the page scrolls it clear of the bottom bar. */
+@media (max-width: 899px) { html { scroll-padding-bottom: 72px; } }
+html:has(.dock) { scroll-padding-bottom: 96px; }
+
 /* 44px tap targets on phones. Inline links grow by padding, which moves nothing. */
 @media (max-width: 899px) {
   .chip, .toggle, .nav-group a, input, select, label.inline { min-height: 44px; }
   input[type="checkbox"] { min-height: 0; }
   button.check { width: 44px; height: 44px; }
   footer a, footer button.link { min-width: 44px; justify-content: center; }
-  main :is(p, h2) a:not([class]), .back-link, .steps a, .fund-row-head .name a { padding-block: 15px; }
+  main :is(p, h2) a:not([class]), .back-link, .steps a, .steps span, .fund-row-head .name a { padding-block: 15px; }
   p.eyebrow a { padding-inline: 7px; margin-inline: -7px; }
   main button.link { padding-block: 12px; margin-block: -12px; }
 }

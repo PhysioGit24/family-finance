@@ -470,14 +470,16 @@ def init(conn: sqlite3.Connection) -> None:
                 break
     # Once: mutual fund prices were cached in agorot as if shekels, and the right ones would be refused as a
     # unit mix-up. The one listed stock numbered like a fund was always right. Same commit as the key.
-    # shortcut: balances and costs already saved at the wrong price stay, snapshots can't be edited.
+    # shortcut: balances already saved at the wrong price stay, snapshots can't be edited; costs are corrected.
+    fund = ("symbol GLOB '5[0-9][0-9][0-9][0-9][0-9][0-9]' "
+            "AND symbol NOT IN (SELECT number FROM fund_list WHERE kind != 'fund')")
     if not get_setting(conn, "maya_funds_rescaled"):
-        conn.execute(
-            "UPDATE market_data SET value = value / 100 WHERE source = 'maya' AND kind = 'price' "
-            "AND symbol GLOB '5[0-9][0-9][0-9][0-9][0-9][0-9]' "
-            "AND symbol NOT IN (SELECT number FROM fund_list WHERE kind != 'fund')"
-        )
+        conn.execute(f"UPDATE market_data SET value = value / 100 WHERE source = 'maya' AND kind = 'price' AND {fund}")
         set_setting(conn, "maya_funds_rescaled", "1")
+    # Its own key: an install that already divided the prices still has the wrong costs.
+    if not get_setting(conn, "maya_costs_rescaled"):
+        _rescale_costs(conn, fund)
+        set_setting(conn, "maya_costs_rescaled", "1")
     if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
@@ -485,6 +487,30 @@ def init(conn: sqlite3.Connection) -> None:
     newest = max(conn.execute(f"SELECT COALESCE(MAX(id), 0) FROM {table}").fetchone()[0] for table in ID_TABLES)
     with _id_lock:
         _last_id = max(_last_id, newest)
+
+
+def _rescale_costs(conn: sqlite3.Connection, fund: str) -> None:
+    """The cost of a fund was worked out from those 100x prices too (accounts.tracked_basis)."""
+    bought: dict[int, int] = {}  # real money of ticked purchases, as in gains._ticks (db can't import gains)
+    ticked: dict[int, float] = {}  # and the units they added
+    for t in conn.execute("SELECT amount, applied FROM transfers WHERE applied IS NOT NULL"):
+        applied = json.loads(t["applied"])
+        if (applied.get("shares") or 0) > 0:
+            account = applied.get("account_id")
+            bought[account] = bought.get(account, 0) + (applied.get("invested") or t["amount"])
+            ticked[account] = ticked.get(account, 0) + applied["shares"]
+    for acc in conn.execute(
+        "SELECT id, shares, tracked_basis, (SELECT value FROM market_data m WHERE m.source = 'maya' AND m.kind = 'price' "
+        "AND m.symbol = accounts.symbol ORDER BY m.date DESC LIMIT 1) AS price FROM accounts "
+        f"WHERE price_source = 'maya' AND shares > 0 AND tracked_basis IS NOT NULL AND {fund}"
+    ).fetchall():
+        real = bought.get(acc["id"], 0)
+        loose, rest = acc["shares"] - ticked.get(acc["id"], 0), acc["tracked_basis"] - real  # not ticked
+        # Only a cost over 10 times what the units are worth came from a wrong price: a broker file's is real.
+        worth = (acc["price"] or 0) * 100  # of one unit
+        if worth and (acc["tracked_basis"] > 10 * acc["shares"] * worth or loose > 0.01 and rest > 10 * loose * worth):
+            conn.execute("UPDATE accounts SET tracked_basis = ? WHERE id = ?",
+                         (round(rest / 100 + real), acc["id"]))
 
 
 @contextmanager

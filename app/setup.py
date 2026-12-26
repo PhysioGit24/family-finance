@@ -14,6 +14,7 @@ from datetime import date
 from urllib.parse import urlencode
 
 from fastapi import Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from . import estimates, jobs, logic, lookup, track_list
@@ -306,7 +307,11 @@ def add_routes(app, conn, current_user, render, new_account) -> None:
 
     @app.post("/setup/funds")
     async def setup_funds(request: Request, user=Depends(current_user)):
-        draft, form = draft_or_none(), await request.form()
+        # The lookup waits on other sites, so everything after the form runs off the event loop.
+        return await run_in_threadpool(add_or_remove, await request.form(), user)
+
+    def add_or_remove(form, user):
+        draft = draft_or_none()
         if draft is None:
             return RedirectResponse("/", status_code=303)
         funds = draft.setdefault("funds", [])

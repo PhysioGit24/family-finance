@@ -58,6 +58,8 @@
     "Loading...": "בטעינה...",
     "Failed: {x}": "נכשל: {x}",
     "the app did not load": "האפליקציה לא נטענה",
+    "Something went wrong. Your saved data is safe. Go back and try again.": "משהו השתבש. הנתונים השמורים שלכם בטוחים. חזרו אחורה ונסו שוב.",
+    "Alloc couldn't open your data. It is still saved on this phone. Download a backup before you do anything else.": "Alloc לא הצליח לפתוח את הנתונים. הם עדיין שמורים בטלפון. הורידו גיבוי לפני כל דבר אחר.",
     "Alloc stopped": "Alloc הפסיק לפעול",
     "Alloc stopped.": "Alloc הפסיק לפעול.",
     "Reload": "טעינה מחדש",

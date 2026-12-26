@@ -1,6 +1,11 @@
 """Adding a fund by its TASE number or ticker, and the overview chart starting on day one."""
+import asyncio
+import json
 import re
-from datetime import date
+import urllib.request
+from datetime import date, datetime
+
+import pytest
 
 from app import lookup, projection, sources
 from conftest import plain
@@ -414,3 +419,56 @@ def test_words_are_never_sent_to_a_price_source(conn, monkeypatch):
     for ticker in ("VOO", "BRK-B", "^GSPC", "ILS=X", "GC=F", "M&M.NS", "0700.HK", "AAPL250117C00150000"):
         assert lookup.lookup(conn, ticker)["found"], ticker
     assert len(sent) == 8
+
+
+def _hanging_sites(monkeypatch):
+    """Sites that never answer; notes for each call whether it ran on the event loop and had a time limit."""
+    calls = []
+
+    def hang(req, timeout=None, **k):
+        try:
+            asyncio.get_running_loop()
+            on_loop = True
+        except RuntimeError:
+            on_loop = False
+        calls.append((on_loop, sources._budget.get()))
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(urllib.request, "urlopen", hang)
+    return calls
+
+
+@pytest.mark.parametrize("path, data", [
+    ("/funds/lookup?q=VOO", None),  # a plain handler: the limit has to reach its thread
+    ("/accounts", {"name": "x", "bucket": "long_term", "symbol": "VOO", "shares": "3", "invested_date": "2026-01-05"}),
+    ("/accounts/add-several", {"bucket": "long_term", "symbol_0": "1183441", "symbol_1": "1183442"}),
+    ("/accounts/import/confirm", {"take_1183450": "1"}),
+    ("/setup/funds", {"symbol": "1183441", "kind": "stocks", "units": "5"}),
+])
+def test_lookups_in_a_request_are_limited_and_leave_the_loop_free(client, monkeypatch, path, data):
+    if path == "/setup/funds":
+        client.db.execute("DELETE FROM settings WHERE key = 'setup_done'")
+    trade = {"symbol": "1183450", "name": "F", "date": "2026-01-05", "action": "buy", "units": 10, "amount": 100000,
+             "fee": 0, "currency": "ILS", "uncertain": False, "rate": 1.0}
+    draft = {"broker": "psagot", "on": "2026-10-01", "saved_at": datetime.now().isoformat(), "skipped": {}, "cash": None,
+             "has_holdings": False, "funds": [{"symbol": "1183450", "name": "F", "trades": [trade], "units": 10,
+             "lots": [{"date": "2026-01-05", "units": 10, "cost": 100000, "estimated": False}], "cost": 100000,
+             "value": None, "flags": []}]}
+    client.db.execute("INSERT INTO settings VALUES ('broker_import:Alex', ?)", (json.dumps(draft),))
+    client.db.commit()
+    calls = _hanging_sites(monkeypatch)
+    r = client.post(path, data=data, follow_redirects=False) if data else client.get(path)
+    assert r.status_code in (200, 303)
+    assert calls and not any(on_loop for on_loop, _ in calls)
+    budgets = {budget for _, budget in calls}
+    assert len(budgets) == 1 and None not in budgets  # one deadline for the whole request
+
+
+def test_a_save_finishes_when_the_time_for_lookups_is_up(client, monkeypatch):
+    calls = _hanging_sites(monkeypatch)
+    spent = sources.Budget
+    monkeypatch.setattr(sources, "Budget", lambda *a, **k: spent(total=0))
+    r = client.post("/accounts/add-several", data={"bucket": "long_term", "symbol_0": "1183441", "symbol_1": "VOO",
+                    "units_1": "3"}, follow_redirects=False)
+    assert r.status_code == 303 and "error" not in r.headers["location"] and not calls
+    assert client.db.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 2

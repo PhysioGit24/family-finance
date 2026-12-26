@@ -35,8 +35,8 @@ SAVED = {"long_term": 4_000, "short_term": 2_000}  # each approved month
 
 def month_starts(today: date) -> list[date]:
     """The first of each of the last MONTHS - 1 months, then today."""
-    first = today.year * 12 + today.month - 1
-    return [date(m // 12, m % 12 + 1, 1) for m in range(first - MONTHS + 2, first + 1)] + [today]
+    last = today.year * 12 + today.month - 1 - (today.day == 1)  # on the 1st, today already is this month's first
+    return [date(m // 12, m % 12 + 1, 1) for m in range(last - MONTHS + 2, last + 1)] + [today]
 
 
 def price(today_price: float, step: int) -> float:
@@ -80,7 +80,8 @@ def seed(conn, today: date | None = None) -> None:
             conn.execute("UPDATE accounts SET invested = ? WHERE id = ?", (invested, acc))
     gains.set_up(conn)
     people = conn.execute("SELECT id, name FROM users ORDER BY id").fetchall()
-    for day in days[:-2]:  # this month's session is still to do
+    # The 11 months before this one: this month's session is still to do.
+    for day in [d for d in days if d < today.replace(day=1)][2 - MONTHS:]:
         session = logic.get_or_create_session(conn, day.strftime("%Y-%m"))
         logic.save_plan(conn, session, sum(SAVED.values()) * 100, {b: a * 100 for b, a in SAVED.items()}, {}, "", PEOPLE[0])
         logic.approve(conn, session, people[0]["id"], people[0]["name"])

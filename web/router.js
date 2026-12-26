@@ -11,7 +11,7 @@
   const fail = message => { status.textContent = 'Failed: ' + message; };
   const IDLE = 15 * 60 * 1000;
   let worker, unlockFrame, unlocked = false, lastTap = Date.now();
-  let ready = false, stopped = false, unsaved = '', locking = false, askedDaily = false;
+  let ready = false, stopped = false, stuck = false, unsaved = '', locking = false, askedDaily = false;
   const banner = document.getElementById('alert');
 
   function alertWith(text, label, action) {
@@ -37,7 +37,12 @@
         unsaved = data.unsaved;
         if (unsaved) alertWith(`Couldn't save on this phone: ${unsaved}. Download a backup before locking.`,
           'Lock without saving', () => location.reload());
-        else banner.hidden = true;
+        else if (!stuck) banner.hidden = true;
+      }
+      if (data.stuck && !stuck) {
+        stuck = true;  // the banner stays: it is the only way to the backup
+        alertWith("Alloc couldn't open your data. It is still saved on this phone. Download a backup before you do anything else.",
+          'Download a backup', () => showUnlock('#settings'));
       }
       const done = waiting.get(data.id);
       waiting.delete(data.id);
@@ -141,8 +146,9 @@
     if (path === '/security') return showUnlock('#settings');  // a screen of the web layer, not of the app
     const tap = ++latest;
     status.textContent = 'Loading...';
-    return ask(method, url, body, type).then(({ answer, error }) => {
+    return ask(method, url, body, type).then(({ answer, error, plain }) => {
       if (tap !== latest) return;  // a later tap won
+      if (plain) return void (status.textContent = stuck ? '' : error);  // stuck: the banner says it
       if (error) return fail(error);
       const attached = answer.disposition.startsWith('attachment');
       if (answer.type.startsWith('text/html') && !attached) {
