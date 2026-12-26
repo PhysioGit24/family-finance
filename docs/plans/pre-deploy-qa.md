@@ -98,8 +98,7 @@ What they found and is fixed, each with a test that fails first:
 
 Last full run: 1,057 tests, the upgrade rehearsal, all browser checks, the smoke test and the load test pass.
 
-- [ ] Open one PR and read its CI
-- [ ] Release readiness report
+- [x] One PR opened, and the release readiness report given with it
 
 Left for later:
 
